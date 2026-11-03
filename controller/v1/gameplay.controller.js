@@ -397,6 +397,21 @@ const pickWinnerRank = (winnersCards, winnerId) => {
     return (main || winnersCards?.[0])?.rank || null
 }
 
+// FINAL SHOW ka `winnerCards` (zhandu / flipper). Yahan asli dealt cards bhejne se client
+// ko joker wala hand samajh nahi aata tha (7 joker ho to 7♣ dikhta, uski jagah jo card
+// laga wo nahi) — isliye compareResult ke `bestCards` (joker resolve hone ke baad ke 3
+// cards) bhejte hain. compareResult ye pehle hi nikaal chuka hai -> dobara evaluate nahi.
+//  - zhandu DRAW (split): winnerId null hota tha -> winnerCards [] jaata tha. Ab DONO
+//    players ke best hand (3 + 3 = 6 cards, player1 pehle) bhejte hain.
+//  - jeet: sirf winner ke 3 best cards.
+// Baaki variants (classic/muflis/...) -> null, caller purana dealt-cards wala hi bhejega.
+const pickShowBestCards = (gameType, player1, player2, winnerId, splitAmong) => {
+    if (gameType !== gameTypeConstant?.ZHANDU && gameType !== gameTypeConstant?.FLIPPER) return null
+    if (splitAmong) return [...(player1?.bestCards || []), ...(player2?.bestCards || [])]
+    const winner = [player1, player2].find(p => String(p?.playerId) === String(winnerId))
+    return winner?.bestCards || null
+}
+
 const resolveShowdown = async (io, matchData) => {
     // boot ALAG SE pass nahi karte — playersData ke totalBet me boot pehle se hi shamil hai.
     const pots = buildSidePots(matchData?.playersData)
@@ -424,7 +439,20 @@ const resolveShowdown = async (io, matchData) => {
 
     // Saare pot winners ke cards (main winner sabse pehle).
     const winnersCards = buildWinnersCards(matchData, [mainWinner, ...potResults.flatMap(r => r?.winners || [])])
-    const winnerCards = winnersCards.find(x => String(x?.playerId) === String(mainWinner))?.cards || []
+    // zhandu/flipper: winnerCards me joker laga hua best hand (final show jaisa). Fold-win bhi
+    // isi raste aata hai -> pehle yahan asli dealt cards jaate the (3C QH 9D, jabki rank
+    // "Pair of Q" = 3C QH QC). Jokers PER-PLAYER (getApplicableJokerValues) -> all-in wale ko
+    // sirf freeze hue jokers. Main pot tie (split) -> sab tied winners ke best cards, final
+    // show ke draw jaisa (2 players = 6 cards).
+    const isWildGame = matchData?.gameType == gameTypeConstant?.ZHANDU || matchData?.gameType == gameTypeConstant?.FLIPPER
+    const bestCardsOf = (id) => {
+        const pd = matchData?.playersData?.find(x => String(x?.playerId) === String(id))
+        return pd?.cards?.length ? (evaluateBestHandWithJoker(pd.cards, getApplicableJokerValues(matchData, pd))?.usedCards || pd.cards) : []
+    }
+    const mainPotWinners = potResults[0]?.winners || []
+    const winnerCards = isWildGame
+        ? (mainPotWinners.length > 1 ? mainPotWinners : [mainWinner]).flatMap(bestCardsOf)
+        : winnersCards.find(x => String(x?.playerId) === String(mainWinner))?.cards || []
     const winnerRank = pickWinnerRank(winnersCards, mainWinner)
 
     // Non-folded players ke cards reveal (client showdown dikha sake).
@@ -550,6 +578,7 @@ const placeBetCore = async (io, user, socketId, data, matchIdHint = null) => {
         // turnManager se filter ho jaata) — par forced side show to phir bhi chalana hai,
         // isliye us case ko chhoot di. Flipper ki normal chaal purane raste se hi jaati hai.
         if (!isZhandu && !(isFlipper && isAllInMove) && !nextPlayerTurnId) return;
+        let counterAnnouncement = false
 
         matchData.playersData.map((x) => {
             if (String(x?.playerId) == String(userId)) {
@@ -580,6 +609,7 @@ const placeBetCore = async (io, user, socketId, data, matchIdHint = null) => {
                 }
                 x.totalBet += betPut || 0
                 x.turn = false
+                counterAnnouncement=x?.seenMoves == 1
             }
             else if (nextPlayerTurnId && String(x?.playerId) == String(nextPlayerTurnId)) {
                 x.turn = true
@@ -665,12 +695,12 @@ const placeBetCore = async (io, user, socketId, data, matchIdHint = null) => {
         matchData.players.forEach((player) => {
             if(isUserExitInMatch(matchData, player?._id)) return;
             console.log(":::::::::::::::::::::::::::::::pakced or not ::::::::::::::", isPacked ,index)
-            const data = {_id: matchData?._id, userId, index, isPacked, currentBetAmount: betAmount ||matchData?.currentBetAmount, pot: matchData?.pot, selfCoin:selfCoin, selfBet,isFlipper, jokerCards: matchData?.jokerCards}
+            const data = {_id: matchData?._id, userId, index, isPacked, currentBetAmount: betAmount ||matchData?.currentBetAmount, pot: matchData?.pot, selfCoin:selfCoin, selfBet,isFlipper, jokerCards: matchData?.jokerCards,counterAnnouncement}
             emitToUser(io, player?._id, socketEmit.successPlaceBet, data);
         });
 
 
-        this.sendCommonEmitForWatcher(io, matchData, socketEmit.successPlaceBet, { _id: matchData?._id, userId, index, isPacked, currentBetAmount: matchData?.currentBetAmount, pot: matchData?.pot, selfCoin, selfBet,isFlipper,jokerCards: matchData?.jokerCards })
+        this.sendCommonEmitForWatcher(io, matchData, socketEmit.successPlaceBet, { _id: matchData?._id, userId, index, isPacked, currentBetAmount: matchData?.currentBetAmount, pot: matchData?.pot, selfCoin, selfBet,isFlipper,jokerCards: matchData?.jokerCards ,counterAnnouncement})
 
         // ===== ZHANDU: all-in aware routing =====
         if (isZhandu) {
@@ -1085,7 +1115,9 @@ module.exports.sideShowOld = async (io, user, socketId, data = {}) => {
           
             // DRAW (zhandu split) me single winner nahi hota -> splitAmong ke sabke cards.
             const winnersCards = buildWinnersCards(matchData, splitAmong && splitAmong.length ? splitAmong : [winnerId])
-            const winnerCards = winnersCards.find(x => String(x?.playerId) === String(winnerId))?.cards || []
+            // zhandu/flipper -> joker resolve hua best hand (draw me dono ke 6); baaki -> dealt cards.
+            const winnerCards = pickShowBestCards(matchData?.gameType, player1, player2, winnerId, splitAmong)
+                || winnersCards.find(x => String(x?.playerId) === String(winnerId))?.cards || []
             const winnerRank = pickWinnerRank(winnersCards, winnerId)
 
             const showLooserId = splitAmong? "123xyz" : (totalActivePlayers.find(x => String(x?.playerId) !== String(winnerId))?.playerId || "123xyz")
@@ -1271,7 +1303,9 @@ module.exports.sideShow = async (io, user, socketId, data = {}) => {
           
             // DRAW (zhandu split) me single winner nahi hota -> splitAmong ke sabke cards.
             const winnersCards = buildWinnersCards(matchData, splitAmong && splitAmong.length ? splitAmong : [winnerId])
-            const winnerCards = winnersCards.find(x => String(x?.playerId) === String(winnerId))?.cards || []
+            // zhandu/flipper -> joker resolve hua best hand (draw me dono ke 6); baaki -> dealt cards.
+            const winnerCards = pickShowBestCards(matchData?.gameType, player1, player2, winnerId, splitAmong)
+                || winnersCards.find(x => String(x?.playerId) === String(winnerId))?.cards || []
             const winnerRank = pickWinnerRank(winnersCards, winnerId)
 
             const showLooserId = splitAmong? "123xyz" : (totalActivePlayers.find(x => String(x?.playerId) !== String(winnerId))?.playerId || "123xyz")

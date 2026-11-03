@@ -21,6 +21,9 @@ Match ke players ko unke seat-index (`checkIndex`) ke hisaab se ascending order 
 ### `pickWinnerRank(winnersCards, winnerId)`
 `roundWinner` payload ka top-level `winnerRank` nikaalta hai — main winner ke hand ka detail label (`"Trail of Q"`, `"Pure Sequence Q-K-A"`, `"Sequence 7-8-9"`, `"Color K high"`, `"Pair of K"`, `"High Card A"`; `getHandRankLabel` — `utils.js`). Draw (zhandu split) me `winnerId` null hota hai, par dono hand barabar hote hain → pehle winner ka rank hi return hota hai. Har `roundWinner` emit (showdown, fold-win, final show — players + watchers) me `winnerRank` jaata hai.
 
+### `pickShowBestCards(gameType, player1, player2, winnerId, splitAmong)` — module-private
+Final show (`sideShow` → 2 active players) ke `roundWinner.winnerCards` ke liye. Sirf **zhandu / flipper** me kaam karta hai: `compareResult` ke `bestCards` (joker resolve hone ke baad ke 3 cards) reuse karta hai, dobara evaluate nahi karta. Zhandu draw (`splitAmong` set) → dono players ke best cards, `player1` pehle (3 + 3 = 6). Jeet → sirf winner ke 3 best cards. Baaki variants → `null`, aur caller purane dealt cards (`winnersCards` se) pe fall back karta hai. All-in showdown / fold-win (`resolveShowdown`) me bhi yahi rule hai, par wahan best hand har winner ke apne jokers (`getApplicableJokerValues`, all-in freeze) se `evaluateBestHandWithJoker` karke banta hai, aur main pot tie me sab tied winners ke best cards jaate hain. Dhyan rahe: jokers poore deck se replace hote hain, to draw ke 6 cards me same card do baar dikh sakta hai (dono ne joker se `KC` banaya ho).
+
 ### `buildWinnersCards(matchData, winnerIds = [])`
 Har entry me `rank` bhi hota hai (hand ka detail label jaise `"Trail of Q"`, `getHandRankLabel` se — `utils.js`). Jokers per-player lagte hain (`getApplicableJokerValues`), to zhandu all-in wale ka rank unhi freeze hue jokers se banta hai jinse wo jeeta.
 
