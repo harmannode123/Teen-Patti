@@ -159,6 +159,10 @@ const startTurnWorker = () => {
                     // requester ki chaal laga do (auto-pack ki jagah, wo yahan cancel ho chuka).
                     await gameplay._flowSideShowTimeout(io, d.matchId, d.requesterId, d.responderId);
                     break;
+                case "flipperChain":
+                    // FLIPPER §4: all-in ne forced show jeeta -> agle left se agla forced show.
+                    await gameplay._flowFlipperChain(io, d.matchId, d.allInPlayerId, d.packed);
+                    break;
                 case "startNext":
                     // Round khatam -> agla match shuru.
                     await gameplay._flowStartNext(io, d.matchId);

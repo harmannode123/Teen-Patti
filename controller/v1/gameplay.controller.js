@@ -430,12 +430,19 @@ const resolveShowdown = async (io, matchData) => {
         potResults.push({ potNo: i, amount: pot.amount, eligible: pot.eligible, winners: res.winners, hand: res.handName })
     }
 
+    const mainWinner = potResults[0]?.winners?.[0] || null
+
+    // DOUBLE-CREDIT GUARD: pehle `end: true` (sirf `end: false` wale pe), credit BAAD me.
+    // Pehle credit pehle hota tha aur `end` baad me -> galti se ye do baar chalta to pot do
+    // baar credit ho jaata. Ab jo call match ko end nahi kar paayi (pehle hi ho chuka) wo
+    // yahin nikal jaati — na credit, na emit, na naya round.
+    const claimed = await matchSchema.model.updateOne({ _id: matchData?._id, end: false }, { end: true, winner: mainWinner, pots: potResults })
+    if (!claimed?.modifiedCount) return
+
     // Har pot uske winners me equally credit (splitPotEqually pot-conserving hai).
     for (const r of potResults) {
         await splitPotEqually(r.winners, r.amount, matchData?._id, r.potNo)
     }
-
-    const mainWinner = potResults[0]?.winners?.[0] || null
 
     // Saare pot winners ke cards (main winner sabse pehle).
     const winnersCards = buildWinnersCards(matchData, [mainWinner, ...potResults.flatMap(r => r?.winners || [])])
@@ -470,7 +477,9 @@ const resolveShowdown = async (io, matchData) => {
     this.sendCommonEmitForWatcher(io, matchData, socketEmit.roundWinner, { _id: matchData?._id, winnerId: mainWinner, winnerCards, winnerRank, rank: winnerRank,winnersCards, pots: potResults, reveal, isShowdown: true, previousWinnerSeatIndex, nextRoundIn: NEXT_ROUND_SEC })
 
     await cancelAutoPack(matchData?._id)
-    matchData = await matchSchema.model.findOneAndUpdate({ _id: matchData?._id, end: false }, { end: true, winner: mainWinner, pots: potResults }, { new: true }).populate('players', 'name socketId coins').lean()
+    // End upar guard me ho chuka — yahan sirf FRESH padho (credit ke baad) taaki selfCoin sahi jaaye.
+    matchData = await matchSchema.model.findById(matchData?._id).populate('players', 'name socketId coins').lean()
+    if (!matchData) return
 
     matchData.players.forEach(player => {
         if(isUserExitInMatch(matchData, player?._id)) return;
@@ -577,7 +586,11 @@ const placeBetCore = async (io, user, socketId, data, matchIdHint = null) => {
         // FLIPPER all-in: yahan bhi nextPlayerTurnId null aa sakta hai (all-in wala khud
         // turnManager se filter ho jaata) — par forced side show to phir bhi chalana hai,
         // isliye us case ko chhoot di. Flipper ki normal chaal purane raste se hi jaati hai.
-        if (!isZhandu && !(isFlipper && isAllInMove) && !nextPlayerTurnId) return;
+        // FLIPPER + hand me all-in baitha: akela bettor bacha ho to bhi null aata hai. Pehle
+        // yahin chup-chaap return hota tha -> chaal AUR 30s autopack dono ignore -> match
+        // hamesha ke liye atak jaata (live test S4). Ab move record hota hai aur tail
+        // (flipperNeedsShowdown) showdown kara deta hai.
+        if (!isZhandu && !(isFlipper && (isAllInMove || flipperAllInInHand(matchData?.playersData))) && !nextPlayerTurnId) return;
         let counterAnnouncement = false
 
         matchData.playersData.map((x) => {
@@ -722,6 +735,17 @@ const placeBetCore = async (io, user, socketId, data, matchIdHint = null) => {
         // Aage ka turn allInSideShow khud schedule karta hai (chain khatam hone par).
         else if (isFlipper && isAllInMove) {
             await this.allInSideShow(io, matchData, userId)
+        }
+        // ===== FLIPPER: hand me all-in baitha hai -> showdown ya agla bettor =====
+        // Neeche wala classic tail "turnManager null = sab pack, akela bacha winner" maanta
+        // hai — wo all-in ko ginta hi nahi. Isse bettor bina show ke poora pot le jaata tha
+        // aur all-in wala (chahe AAA ho) khaali haath (live test S2). Yahan resolveShowdown
+        // side pots ke saath sahi baant deta hai; akele bache bettor ne abhi decide nahi
+        // kiya to usko turn (classic tail usko bhi "winner" bana deta). Hand me all-in na ho
+        // to ye branch lagti hi nahi -> flipper ki normal game purane raste pe hi.
+        else if (isFlipper && flipperAllInInHand(matchData?.playersData)) {
+            if (!nextPlayerTurnId || flipperNeedsShowdown(matchData?.playersData, userId)) await resolveShowdown(io, matchData)
+            else await scheduleFlow("betTurn", { matchId: String(matchData?._id), playerTurnId: String(nextPlayerTurnId) }, 2000)
         }
         // ===== BAAKI variants: ORIGINAL single-winner tail (untouched) =====
         else if (turnManager(matchData?.playersData, nextPlayerTurnId)) {
@@ -1238,6 +1262,10 @@ module.exports.sideShow = async (io, user, socketId, data = {}) => {
             // cache delete, startNextRound — isliye yahan se seedha return.
             const contenders = matchData?.playersData?.filter(x => !x?.isPacked) || []
             if (contenders.length > totalActivePlayers.length) {
+                // FRESH padho: `matchData` show bet ($inc pot/totalBet upar) se PEHLE ka hai.
+                // Purana object dene se buildSidePots purane totalBet se pots banata -> requester
+                // ka show bet kisi pot me nahi aata aur coins gayab (simulation: 650 rounds).
+                matchData = await matchSchema.model.findById(matchData?._id).populate('players', 'name socketId coins').populate('watchers', '_id name socketId coins').lean()
                 await resolveShowdown(io, matchData)
                 return
             }
@@ -1561,8 +1589,9 @@ module.exports.respondToSideShow = async (io, user, socketId, data = {}) => {
 // LOCK: ye `placeBetCore` ke andar se call hota hai jo pehle se match lock leke baitha hai.
 // Yahan lock DOBARA mat lena — apne aap se deadlock ho jayega (CLAUDE.md wali discipline).
 //
-// Abhi ek LINK handle hota hai (all-in vs left wala). Chain — left wala haara to agle left
-// se phir show — agla step hai; neeche TODO pe marker laga hai.
+// Ek call = chain ka ek LINK (all-in vs left wala). All-in jeeta to agla link
+// `flipperChain` BullMQ job (_flowFlipperChain) FLIPPER_CHAIN_MS baad isi function ko
+// dobara chalata hai — chain tab tak jab tak all-in haare ya sirf 2 bachein.
 module.exports.allInSideShow = async (io, matchData, allInPlayerId) => {
     try {
         const playersData = matchData?.playersData || []
@@ -1617,8 +1646,15 @@ module.exports.allInSideShow = async (io, matchData, allInPlayerId) => {
         const looser = playersData.find(x => String(x?.playerId) === String(looserId))
         const newJokers = replaceVariableJokers(matchData?.jokerCards, looser?.cards)
 
+        // `turn: null` (decision D4, sasta tareeka): show/chain ke dauraan kisi ka turn nahi.
+        // placeBetCore turn match na ho to move reject karta hi hai -> beech me aayi chaal ya
+        // late autopack apne aap no-op. Turn neeche wapas set hota hai jab betting resume ho.
+        // `flipperAllInShow: true` = "turn null hai kyunki flipper all-in show chal raha" —
+        // client isi key se pehchaanta hai, aur _flowFlipperChain bhi sirf isi pe chalta hai.
         matchData = await matchSchema.model.findOneAndUpdate({ _id: matchData?._id, end: false }, {
             playersData,
+            turn: null,
+            flipperAllInShow: true,
             ...(newJokers ? { jokerCards: newJokers } : {}),
         }, { new: true }).populate('players', 'name socketId coins').populate('watchers', '_id name socketId coins').lean()
 
@@ -1628,7 +1664,16 @@ module.exports.allInSideShow = async (io, matchData, allInPlayerId) => {
 
         // Cards sirf un DO ko jo show me the — baaki table ko sirf natija. Yahi rule
         // `respondToSideShow` bhi follow karta hai, to client ko naya case nahi milega.
-        const result = { _id: matchData?._id, winnerId, looserId, isDraw: String(winner) === "DRAW", isForced: true, reason: "allInSideShow" }
+        // Aage kya hoga — emit se PEHLE tay, taaki payload me hi client ko bata sakein:
+        //   roundOver -> 1 bacha / §4 "2 bache -> direct show" / koi bettor nahi -> showdown
+        //   chainNext -> all-in jeeta aur round baaki -> agla forced show aayega
+        const stillInHand = matchData.playersData.filter(x => !x?.isPacked)
+        const roundOver = stillInHand.length <= 1 || flipperNeedsShowdown(matchData.playersData)
+        const chainNext = !allInLost && !roundOver
+
+        // `flipperAllInShow`: true = chain jaari, agla forced show aa raha (turn null rahega);
+        // false = show/chain khatam (betting resume ya showdown).
+        const result = { _id: matchData?._id, winnerId, looserId, isDraw: String(winner) === "DRAW", isForced: true, reason: "allInSideShow", flipperAllInShow: chainNext }
         const shownTo = [String(me?.playerId), String(opponent?.playerId)]
         matchData.players.forEach((player) => {
             if(isUserExitInMatch(matchData, player?._id)) return;
@@ -1641,33 +1686,84 @@ module.exports.allInSideShow = async (io, matchData, allInPlayerId) => {
         if (newJokers) this.emitJokerOpened(io, matchData, matchData?.jokerCards?.[0], looserId)
 
         // ===== Ab aage kya =====
-        const stillInHand = matchData.playersData.filter(x => !x?.isPacked)
+        // Round khatam: resolveShowdown side pots ke saath pot baant deta hai (1 eligible ho to
+        // bina compare ke wahi winner). §4 "sirf 2 bache -> direct show" bhi yahi hai — pehle
+        // yahan akele bettor ko betTurn chala jaata aur match atak jaata (live test S4).
+        if (roundOver) return await resolveShowdown(io, matchData)
 
-        // Ek hi bacha -> round wahin khatam. resolveShowdown side pots ke saath pot baant
-        // deta hai (1 eligible ho to bina compare ke wahi winner).
-        if (stillInHand.length <= 1) return await resolveShowdown(io, matchData)
+        // §4 CHAIN: all-in JEETA -> process khatam nahi, uska hand agle left se phir forced
+        // show. "Agla left" alag se track nahi karna — haara hua pack ho chuka, to agli
+        // call me inHand list ka pichhla banda apne aap agla left hai (all-in ho to bhi, user
+        // decision: usse bhi forced show). Har link ek banda pack karta hai -> chain pakka
+        // khatam hoti (roundOver check). BullMQ job, setTimeout nahi (reload-safe).
+        // `packed` = abhi kitne pack hain — duplicate/late job ise match karke pehchaanta hai.
+        if (chainNext) {
+            const packed = matchData.playersData.filter(x => x?.isPacked).length
+            return await scheduleFlow("flipperChain", { matchId: String(matchData?._id), allInPlayerId: String(allInPlayerId), packed }, FLIPPER_CHAIN_MS)
+        }
 
-        // TODO (agla step — chain): agar all-in wala JEETA hai (allInLost === false) to §4
-        // kehta hai process khatam nahi hota — uska hand agle left active player se phir
-        // forced show me jaayega, aur tab tak jab tak wo haare ya sirf 2 bachein.
-        // Filhaal chain nahi hai: dono soorat me betting normal resume ho jaati hai.
-        if (!allInLost) console.log(":::::flipper all-in chain pending (left wala haara):::::", { matchId: String(matchData?._id), allInPlayerId: String(allInPlayerId) })
-
-        // Betting resume. Turn `placeBetCore` pehle hi agle bettor pe set kar chuka hai;
-        // par agar wahi banda abhi show me haar ke pack ho gaya to uske aage wale ko do.
-        let nextTurnId = matchData?.turn
-        const turnPd = matchData.playersData.find(x => String(x?.playerId) === String(nextTurnId))
-        if (!turnPd || turnPd?.isPacked || turnPd?.isAllIn) nextTurnId = nextBettorFrom(matchData.playersData, looserId)
+        // All-in haara -> chain khatam, betting resume: all-in wale ke baad ka agla bettor
+        // (wahi jisko placeBetCore ne turn diya tha, agar wo show me pack nahi hua).
+        const nextTurnId = nextBettorFrom(matchData.playersData, allInPlayerId)
 
         // Koi bet karne wala hi nahi bacha (sab all-in) -> showdown.
         if (!nextTurnId) return await resolveShowdown(io, matchData)
 
-        await matchSchema.model.updateOne({ _id: matchData?._id, end: false }, { turn: nextTurnId })
+        await matchSchema.model.updateOne({ _id: matchData?._id, end: false }, { turn: nextTurnId, flipperAllInShow: false })
         await deleteMatch(matchData?._id)   // turn badla -> cache stale, agla read fresh ho
         await scheduleFlow("betTurn", { matchId: String(matchData?._id), playerTurnId: String(nextTurnId) }, FLIPPER_CHAIN_MS)
 
     } catch (error) {
         console.log("allInSideShow error =>", error.message)
+    }
+}
+
+// FLIPPER: hand me (packed nahi) koi ALL-IN baitha hai? Tabhi neeche wala showdown rule lagta
+// hai — warna classic flipper flow bilkul waisa hi.
+const flipperAllInInHand = (playersData) => (playersData || []).some(x => !x?.isPacked && x?.isAllIn)
+
+// FLIPPER + all-in hand me: ab betting rok ke SHOWDOWN karna hai ya nahi.
+//   - sirf 2 bache (§4 "only 2 left -> direct show")
+//   - koi bettor hi nahi bacha (sab all-in)
+//   - akela bettor bacha aur usne ABHI chaal chal di (`justActedId`) -> uske saamne bet
+//     lagane wala koi nahi, aage turn ka matlab nahi
+// Akela bettor jisne abhi tak decide nahi kiya (2+ all-in ke saath) -> false: use turn milta
+// hai (chaal / all-in / pack). Pehle ye case bhi seedha showdown ho jaata tha (S6 regression).
+// Do jagah lagta hai (placeBetCore tail + allInSideShow) — ek hi rule, ek hi function.
+const flipperNeedsShowdown = (playersData, justActedId = null) => {
+    if (!flipperAllInInHand(playersData)) return false
+    const inHand = (playersData || []).filter(x => !x?.isPacked)
+    const bettors = inHand.filter(x => !x?.isAllIn)
+    if (inHand.length <= 2 || bettors.length === 0) return true
+    return bettors.length === 1 && String(bettors[0]?.playerId) === String(justActedId)
+}
+
+// FLIPPER §4 CHAIN ka agla link (BullMQ `flipperChain` job, allInSideShow schedule karta hai).
+// Ye placeBetCore ke andar se NAHI aata, isliye lock KHUD leta hai (allInSideShow lock nahi
+// leta). Fire hone pe sab dobara validate: match chalu, flipper, chain chal rahi (turn null),
+// all-in banda abhi bhi hand me, aur `packed` ginti wahi jo schedule ke waqt thi — late ya
+// duplicate job pe ek bhi shart toote to no-op (baaki flow jobs wala hi rule).
+module.exports._flowFlipperChain = async (io, matchId, allInPlayerId, packed) => {
+    let lockToken = null
+    try {
+        if (!matchId || !allInPlayerId) return
+        lockToken = await acquireLock(matchId)
+        if (!lockToken) return console.log("_flowFlipperChain: lock nahi mila", matchId)
+
+        const match = await getMatch(matchId, { populate: true })
+        if (!match || match.end || !match.start || match.gameType !== gameTypeConstant?.FLIPPER) return
+        // turn null wala check SIRF flipper all-in show ke dauraan — key false matlab chain
+        // khatam ho chuki (betting resume), ye job late hai.
+        if (!match.flipperAllInShow || match.turn) return
+        const me = match.playersData?.find(x => String(x?.playerId) === String(allInPlayerId))
+        if (!me || me.isPacked || !me.isAllIn) return
+        if (match.playersData.filter(x => x?.isPacked).length !== Number(packed)) return
+
+        await module.exports.allInSideShow(io, match, allInPlayerId)
+    } catch (e) {
+        console.log("_flowFlipperChain error =>", e.message)
+    } finally {
+        if (lockToken) await releaseLock(matchId, lockToken)
     }
 }
 
@@ -1970,7 +2066,9 @@ module.exports.resyncMatch = async (io, user, socketId, data = {}) => {
             index: checkIndex(matchData, matchData?.turn),
             pot: matchData?.pot,
             matchStart: matchData?.start,
-            isWatcher: watchers &&  watchers?.includes(String(user?._id))?true:false
+            isWatcher: watchers &&  watchers?.includes(String(user?._id))?true:false,
+            // FLIPPER: reconnect pe client jaane ki all-in forced show/chain chal rahi hai (turn null).
+            flipperAllInShow: !!matchData?.flipperAllInShow
         }
 
 

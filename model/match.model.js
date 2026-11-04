@@ -247,6 +247,13 @@ const matchSchema = mongoose.Schema({
         type: Number,
         default: 1
     },
+    // FLIPPER only (§4): all-in ka forced side show / chain abhi chal raha hai. Tab `turn`
+    // null hota hai (betting band) — ye key client ko batati hai ki turn null kyun hai, aur
+    // `_flowFlipperChain` sirf isi ke true hone pe chalta hai. Betting resume pe false.
+    flipperAllInShow: {
+        type: Boolean,
+        default: false
+    },
     scoresData: {
         type: Array,
         default: []
