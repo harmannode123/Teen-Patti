@@ -2021,6 +2021,13 @@ module.exports._flowStartNext = async (io, matchId) => {
     }
 }
 
+// Logo ka full URL — ngrok URL har restart pe badalta hai isliye base .env (PUBLIC_BASE_URL) se aata hai,
+// na ho to SERVER_URL. File public/addaplay-logo.png (transparent) hai, app.js public folder ko /public pe serve karta hai.
+const getGameLogoUrl = () => {
+    const base = String(process.env.PUBLIC_BASE_URL || process.env.SERVER_URL || '').trim().replace(/\/+$/, '');
+    return `${base}/public/addaplay-logo.png`;
+};
+
 module.exports.resyncMatch = async (io, user, socketId, data = {}) => {
   try {
     console.log(":::::::::::::::resyncmatch:::::::::::::::::::::::")
@@ -2068,7 +2075,8 @@ module.exports.resyncMatch = async (io, user, socketId, data = {}) => {
             matchStart: matchData?.start,
             isWatcher: watchers &&  watchers?.includes(String(user?._id))?true:false,
             // FLIPPER: reconnect pe client jaane ki all-in forced show/chain chal rahi hai (turn null).
-            flipperAllInShow: !!matchData?.flipperAllInShow
+            flipperAllInShow: !!matchData?.flipperAllInShow,
+            tabelLogo: getGameLogoUrl()
         }
 
 
@@ -2362,7 +2370,8 @@ module.exports.watchRoom = async (io, user, socketId, data = {}) => {
             index: checkIndex(matchData, matchData?.turn),
             pot: matchData?.pot,
             matchStart: matchData?.start,
-            isWatcher: watchers?.length &&  watchers?.includes(String(user?._id))?true:false
+            isWatcher: watchers?.length &&  watchers?.includes(String(user?._id))?true:false,
+            tabelLogo: getGameLogoUrl()
         }
 
         console.log(":::::::::::::::::::>>.watchy room ::::::::::",payload?.jokerCards)

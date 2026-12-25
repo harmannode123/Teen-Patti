@@ -33,7 +33,7 @@ live-test hone ke baad hi agla.
 - ✅ **Phase 1 — 4 joker + sab shuru me khule (§1)**
 - ✅ **Phase 2 — har fold pe 3 variable joker replace (§2)**
 - ✅ **Phase 3 — side show condition (§3)**
-- ⏳ **Phase 4 — all-in forced side-show chain (§4)** — PENDING (decisions lock ho chuke, neeche dekho)
+- ✅ **Phase 4 — all-in forced side-show chain (§4)**
 - ⏳ **Phase 5 — live socket test + edge cases** — PENDING
 
 ---
@@ -144,11 +144,33 @@ ka all-in block bhi `isZhandu` guard me band). Chahiye:
 **Abhi kya nahi hai:** chain. Left wala haara to §4 kehta hai process jaari rahe — filhaal
 dono soorat me betting resume ho jaati hai. Code me `TODO (agla step — chain)` marker hai.
 
-### Phase 4.2 — chain (left haara → agle left se phir show)  ⏳ PENDING
+### Phase 4.1b — all-in hand me ho tab betting kab ruke  ✅ DONE (live test se mile 2 bug)
 
-- `allInSideShow` ko khud ko dobara call karna (ya BullMQ job se, `FLIPPER_CHAIN_MS` gap pe).
-- D4 wala `flipperChain: true` flag — chain ke dauraan `placeBetCore` move reject kare.
-- Ruknay ki shart: all-in haara, ya sirf 2 bache (→ direct show/showdown).
+5-player live socket test (scratchpad harness, 8 scenario) me 2 bug mile, dono fix:
+- **Match atak jaata tha:** all-in jeeta aur sirf 2 bache (all-in + 1 bettor) → bettor ko
+  `betTurn` chala jaata, uski chaal `placeBetCore` ke early `return` (turnManager `null`) me
+  ignore, 30s autopack bhi wahi ignore → round kabhi khatam nahi.
+- **All-in bina show ke pot se bahar:** all-in hand me, baaki bettors pack hote gaye aur ek
+  bacha → classic tail ne usko poora pot de diya (all-in AAA wala 0 pe).
+
+Fix = `flipperNeedsShowdown` (ek hi rule, `placeBetCore` tail + `allInSideShow` dono me):
+all-in hand me ho aur sirf 2 bache / 0 bettor / akele bettor ne abhi chaal chali → `resolveShowdown`.
+Akela bettor jisne abhi decide nahi kiya (2+ all-in ke saath) → usko turn milta hai.
+Hand me all-in na ho to kuch nahi badla.
+
+### Phase 4.2 — chain (left haara → agle left se phir show)  ✅ DONE
+
+- All-in jeeta aur round baaki → `flipperChain` BullMQ job (`FLIPPER_CHAIN_MS` baad) →
+  `_flowFlipperChain` (lock + validate) → `allInSideShow` dobara. Agla left alag se track nahi:
+  haara hua pack ho chuka, to `inHand` ka pichhla banda apne aap agla left.
+- Agla left khud all-in ho → usse bhi forced show (user decision). Practically ye case banta
+  nahi — all-in ya to apni chain me haar ke pack hota, ya chain jeet ke round khatam karta.
+- D4 ka flag: `turn: null` + match pe `flipperAllInShow: true` (client ke liye key bhi yahi —
+  `sideShowWinner` aur `resyncMatchSuccess` payload me). placeBetCore ka turn check beech ki
+  chaal/autopack apne aap reject karta. Resume pe `flipperAllInShow: false`.
+- Ruknay ki shart: all-in haara (→ betting resume), ya sirf 2 bache / koi bettor nahi (→ showdown).
+- Live test (5 players): S2 poori chain (3 link, wrap-around left), S8 chain beech me ruki,
+  S9 side pot (chhota all-in vs zyada daalne wala bettor).
 
 ### Phase 4 ke DECISIONS — ye PDF me NAHI hain, humne khud tay kiye  🔶
 

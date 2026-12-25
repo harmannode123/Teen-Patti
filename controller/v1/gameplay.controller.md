@@ -117,7 +117,7 @@ Target chunne wala `sideShowTurnManager` ab **all-in players ko skip** karta hai
 
 **Final show pe do emit jaate hain, isi order me:** pehle `sideShowWinner` (`{ player1, player2, winnerId, looserId, isDraw, isFinalShow: true }` — players + watchers dono ko), phir `roundWinner`. Wajah: final show bhi 1v1 card-compare hi hai, to client wahi face-to-face reveal animation chala sake jo side show me chalti hai; pehle sirf `roundWinner` jaata tha aur compare dikhta hi nahi tha. Beech me delay JAAN-BOOJH KE nahi hai — `roundWinner` ka `nextRoundIn` countdown `startNext` job ke saath sync rehna chahiye, sequencing client karta hai. ZHANDU draw (`splitAmong`) me `looserId: null` jaata hai. (Multi-player all-in showdown `resolveShowdown` se jaata hai — wahan sirf `roundWinner`, kyunki wo 1v1 hai hi nahi.)
 
-Isi tarah `totalActivePlayers` (jo `show` vs `side show` decide karta hai) ab sirf **BETTORS** hain — `!isPacked && !isAllIn`. Iske saath ek guard bhi hai: agar contenders (`!isPacked`) bettors se ZYADA hain (matlab koi all-in contender maujood hai) to final-show branch ka seedha 2-way `compareResult` + `creditWinnerPot(pura pot)` **nahi** chalta, balki `resolveShowdown` chalta hai — warna all-in player comparison se hi ud jaata aur uska pot me laga paisa doosre ko chala jaata. Isi wajah se match query me `watchers` bhi populate hota hai (warna `sendCommonEmitForWatcher` ko sirf ObjectId milte aur spectators ko showdown/roundWinner dikhta hi nahi).
+Isi tarah `totalActivePlayers` (jo `show` vs `side show` decide karta hai) ab sirf **BETTORS** hain — `!isPacked && !isAllIn`. Iske saath ek guard bhi hai: agar contenders (`!isPacked`) bettors se ZYADA hain (matlab koi all-in contender maujood hai) to final-show branch ka seedha 2-way `compareResult` + `creditWinnerPot(pura pot)` **nahi** chalta, balki `resolveShowdown` chalta hai — warna all-in player comparison se hi ud jaata aur uska pot me laga paisa doosre ko chala jaata. `resolveShowdown` se pehle match **Mongo se FRESH** padha jaata hai, kyunki requester ka show bet (`pot`/`totalBet` `$inc`) purane `matchData` me nahi hota — pehle wahi purana object jaata tha aur show bet kisi side pot me na aane se coins gayab ho jaate the (`ZHANDU_TEST_REPORT.md` Bug #1). Isi wajah se match query me `watchers` bhi populate hota hai (warna `sendCommonEmitForWatcher` ko sirf ObjectId milte aur spectators ko showdown/roundWinner dikhta hi nahi).
 
 ### `finishSideShow(io, matchData, requesterId, responderId)` — module-private
 Side show ka ANT — **reject** aur **timeout**, dono ka natija bilkul ek hai, isliye ek hi jagah:
@@ -150,12 +150,22 @@ Flipper me all-in move apne aap **left-hand player ke saath forced side show** b
 - **Forced seen (D6):** dono pe `isSeen = true`, par `seenMoves` **nahi** badhta — wo §3 ki side-show eligibility control karta hai, aur cards dekh lene se chaal khelne ka haq nahi mil jaata.
 - **DRAW (D1):** all-in wala haarta — codebase ka purana side-show tie rule (jisne maanga wo haara) aur chain ka pakka terminator.
 - **Looser:** `isPacked = true` (D5 — naya flag nahi, poora system isi pe key karta hai), aur §2 ke hisaab se uski cards se `replaceVariableJokers` → naya board, `jokerOpened` emit.
-- **Emit:** `sideShowWinner` — cards sirf un dono ko (`player1`/`player2`), baaki table + watchers ko sirf natija. Payload me `isForced: true, reason: "allInSideShow"`.
-- **Aage:** 1 hi bacha → `resolveShowdown` (side pots ke saath pot baant). Warna `FLIPPER_CHAIN_MS` (3s, D3) baad agla `betTurn`. Turn `placeBetCore` pehle set kar chuka hota hai; wahi banda show me pack ho gaya to `nextBettorFrom` se agla nikalta hai.
+- **Emit:** `sideShowWinner` — cards sirf un dono ko (`player1`/`player2`), baaki table + watchers ko sirf natija. Payload me `isForced: true, reason: "allInSideShow"`, aur `flipperAllInShow`: `true` = chain jaari (agla forced show aayega, turn null), `false` = show/chain khatam.
+- **Turn:** har link pe match `turn: null` + `flipperAllInShow: true` (betting band — beech ki chaal/autopack placeBetCore ke turn check me apne aap reject). Resume pe `turn` + `flipperAllInShow: false`. Reconnect pe ye key `resyncMatchSuccess` me bhi jaati hai.
+- **Aage:** 1 hi bacha, ya `flipperNeedsShowdown` true (sirf 2 bache = §4 direct show, ya koi bettor nahi) → `resolveShowdown` (side pots ke saath pot baant). All-in JEETA → **chain**: `FLIPPER_CHAIN_MS` (3s, D3) baad `flipperChain` job → `_flowFlipperChain` → yahi function dobara, agle left se (haara hua pack ho chuka, to `inHand` ka pichhla banda apne aap agla left; wo all-in ho to bhi forced show). All-in HAARA → `nextBettorFrom(all-in)` ko 3s baad `betTurn`.
 
 **LOCK nahi leta** — `placeBetCore` ke andar se chalta hai jo pehle se match lock leke baitha hai (dobara lene pe apne aap se deadlock). `placeBetCore` wali hi discipline.
 
-**PENDING:** chain (left wala haara → all-in ka hand agle left player se phir forced show) abhi nahi hai — code me `TODO (agla step — chain)` marker hai. `FLIPPER_PLAN.md` Phase 4 dekho.
+### `_flowFlipperChain(io, matchId, allInPlayerId, packed)` — exported (BullMQ `flipperChain` job)
+Chain ka agla link. placeBetCore ke bahar se aata hai, isliye **lock khud leta hai**. Validate: match chalu, flipper, `flipperAllInShow` true aur `turn` null, all-in banda abhi bhi hand me, aur `packed` ginti schedule ke waqt jitni — koi bhi toote to no-op (late/duplicate job safe). Phir `allInSideShow`.
+
+### `flipperAllInInHand(playersData)` / `flipperNeedsShowdown(playersData, justActedId)` — module-private (FLIPPER §4)
+`flipperAllInInHand`: hand me (packed nahi) koi all-in hai ya nahi — iske bina neeche wala rule lagta hi nahi, classic flipper flow untouched.
+`flipperNeedsShowdown`: all-in hand me ho aur (sirf 2 bache **ya** 0 bettor **ya** akela bettor `justActedId` ne abhi chaal chali) → `true`. Akela bettor jisne abhi decide nahi kiya (2+ all-in ke saath) → `false`, use turn milta hai.
+Do jagah use hota hai:
+- `placeBetCore` tail — flipper ki normal chaal/pack ke baad, all-in hand me ho to classic "akela bacha = winner" tail ki jagah showdown ya agla `betTurn`. Pehle bettor bina show ke poora pot le jaata tha (all-in wala chahe AAA ho).
+- `placeBetCore` ka early `return` (turnManager `null`) — all-in hand me ho to skip nahi hota. Pehle akele bettor ki chaal **aur** autopack dono yahin ignore hote the aur match hamesha ke liye atak jaata tha.
+- `allInSideShow` — forced show ke baad.
 
 ### `nextBettorFrom(playersData, fromPlayerId)` — module-private
 Poori seat-order list pe aage chal ke pehla non-packed, non-all-in player deta hai. `turnManager` yahan kaam nahi karta kyunki wo reference player ko bhi **filtered** list me dhoondta hai — haara hua banda tab tak pack ho chuka hota hai to `null` milta.
@@ -207,7 +217,7 @@ Guard pass hone ke baad: cache invalidate, phir `finishSideShow(io, matchData, r
 ## Resync / exit
 
 ### `resyncMatch(io, user, socketId, data = {})` — exported
-Reconnect ke baad client current match state maang sakta hai (`resyncMatch` event). Reload/disconnect ke beech jo emits miss hue, isse board turant sahi ho jaata hai. Sirf IS user ke apne cards bhejta hai (baaki private, seen hone par hi). ZHANDU me 3 jokers (kaun khula/band) + `movesRound` bhi bhejta hai.
+Reconnect ke baad client current match state maang sakta hai (`resyncMatch` event). Reload/disconnect ke beech jo emits miss hue, isse board turant sahi ho jaata hai. Sirf IS user ke apne cards bhejta hai (baaki private, seen hone par hi). ZHANDU me 3 jokers (kaun khula/band) + `movesRound` bhi bhejta hai. Payload me `gameLogo` bhi jaata hai (`getGameLogoUrl()` → `PUBLIC_BASE_URL`/`SERVER_URL` + `/public/addaplay-logo.png`).
 
 **`timer`:** jiski chaal hai uske turn me jitne second bache hain (`getAutoPackRemainingMs` — auto-pack job se, wahi authority hai). Pehle hamesha `10` jaata tha. Auto-pack job na ho (do turn ke beech ka ~2s gap, side show pending, round khatam) to `0`.
 
@@ -235,7 +245,7 @@ Active (non-ended) matches ki list — har room ke `totalActivePlayers` (players
 Round end se agla round start hone tak ka gap (abhi 10s). `startNextRound` isi se `startNext` BullMQ job schedule karta hai, aur teeno round-end paths ka `roundWinner` payload isi ka second-value `nextRoundIn` bhejta hai — client apna hardcoded countdown na chalaye. Value badalni ho to sirf yahi constant badlo.
 
 ### `watchRoom(io, user, socketId, data = {})` — exported
-User ko room ka watcher banata hai (`$addToSet: watchers`), cache invalidate, aur match ka current state (`turn`, players+index, roomId) `watchRoom` emit karta hai. `timer` = chal rahe turn ke bache hue second (`getAutoPackRemainingMs`, `resyncMatch` jaisa hi) — pehle hamesha `10` tha; auto-pack job na ho to `0`.
+User ko room ka watcher banata hai (`$addToSet: watchers`), cache invalidate, aur match ka current state (`turn`, players+index, roomId) `watchRoom` emit karta hai. `timer` = chal rahe turn ke bache hue second (`getAutoPackRemainingMs`, `resyncMatch` jaisa hi) — pehle hamesha `10` tha; auto-pack job na ho to `0`. Payload me `gameLogo` (logo ka full URL) bhi jaata hai.
 
 ---
 
